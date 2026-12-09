@@ -177,3 +177,12 @@ def test_sdf_and_rdkit_molecule(tmp_path):
     assert np.allclose(src.default_box, np.eye(3) * 9)
     with pytest.raises(formats.FormatError):
         formats.from_rdkit(chem.MolFromSmiles("C"))
+
+
+def test_cell_from_property_record_versions():
+    lattice = [[10, 0, 0], [0, 11, 0], [0, 0, 12]]
+    assert formats.cell_from_property(json.dumps({"version": 1, "lattice": lattice})) is not None
+    for version in (2, "1", 1.0, True, None):
+        text = json.dumps({"version": version, "lattice": lattice})
+        assert formats.cell_from_property(text) is None
+    assert formats.cell_from_property("[1, 2, 3]") is None
