@@ -336,14 +336,22 @@ def valid_cell(box):
     return box
 
 
+def _cell_version_ok(record) -> bool:
+    """True for a ``moleditpy_cell`` record of version 1 (no ``version`` means 1)."""
+    version = record.get("version", 1)
+    return type(version) is int and version == 1
+
+
 def cell_from_property(text):
     """Cell matrix from the suite's `moleditpy_cell` JSON string, or None."""
     if not text:
         return None
     try:
         data = json.loads(text)
+        if not _cell_version_ok(data):
+            return None
         lattice = data["lattice"]
-    except (TypeError, ValueError, KeyError):
+    except (TypeError, ValueError, KeyError, AttributeError):
         return None
     return valid_cell(lattice)
 
