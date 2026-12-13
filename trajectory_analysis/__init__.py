@@ -11,7 +11,7 @@ import logging
 _log = logging.getLogger(__name__)
 
 PLUGIN_NAME = "Trajectory Analysis"
-PLUGIN_VERSION = "0.1.3"
+PLUGIN_VERSION = "0.1.4"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Analyse MD trajectories (multi-frame PDB/GRO/XYZ, SDF conformers): RDF with "
@@ -122,7 +122,9 @@ def initialize(context):
         global _dialog_opened
         dlg = context.get_window(WINDOW_ID)
         if dlg is not None and dlg.isVisible():
-            # An open dialog keeps its settings; the user may still be working.
+            # An open dialog keeps its settings; invalidate any stale molecule frames.
+            if hasattr(dlg, "invalidate_molecule_frames"):
+                dlg.invalidate_molecule_frames()
             return
         current_settings.clear()
         _dialog_opened = False

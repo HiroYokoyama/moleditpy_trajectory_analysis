@@ -218,7 +218,7 @@ _ENERGY_RES = [
     re.compile(r"(?:^|\s)(?:E|energy)\s+" + _NUMBER + r"(?:\s|$)"),
 ]
 _BARE_NUMBER_RE = re.compile(r"^\s*" + _NUMBER + r"\s*$")
-_TIME_RE = re.compile(r"(?:^|\s)(?:t|time)\s*=\s*" + _NUMBER, re.IGNORECASE)
+_TIME_RE = re.compile(r"(?:^|\s)(?:t|[Tt][Ii][Mm][Ee])\s*=\s*" + _NUMBER)
 
 
 def _to_float(text):
@@ -292,7 +292,16 @@ def parse_fixed(arr, starts, width, count):
     values[negative] *= -1.0
     values = values.reshape(m, count)
 
-    bad_rows = np.flatnonzero(~_ALLOWED[chars].all(axis=1))
+    dot_counts = dots.sum(axis=1)
+    minus_counts = (fields == 45).sum(axis=1)
+    plus_counts = (fields == 43).sum(axis=1)
+    all_space = (fields == 32).all(axis=1)
+    suspicious_field = (
+        (dot_counts != 1) | (minus_counts > 1) | (plus_counts > 1) | all_space
+    ).reshape(m, count)
+    bad_rows = np.flatnonzero(
+        ~_ALLOWED[chars].all(axis=1) | suspicious_field.any(axis=1)
+    )
     for r in bad_rows.tolist():
         for k in range(count):
             raw = bytes(chars[r, k * width : (k + 1) * width])
@@ -314,11 +323,15 @@ def parse_fixed(arr, starts, width, count):
 def cell_from_parameters(a, b, c, alpha=90.0, beta=90.0, gamma=90.0):
     """Cell vectors (rows) from lengths and angles in degrees; a along x, b in xy."""
     al, be, ga = np.radians([alpha, beta, gamma])
+    sin_ga = np.sin(ga)
+    if abs(sin_ga) < 1e-12:
+        return np.zeros((3, 3), dtype=np.float64)
     va = np.array([a, 0.0, 0.0])
-    vb = np.array([b * np.cos(ga), b * np.sin(ga), 0.0])
+    vb = np.array([b * np.cos(ga), b * sin_ga, 0.0])
     cx = c * np.cos(be)
-    cy = c * (np.cos(al) - np.cos(be) * np.cos(ga)) / np.sin(ga)
-    cz = np.sqrt(max(c * c - cx * cx - cy * cy, 0.0))
+    cy = c * (np.cos(al) - np.cos(be) * np.cos(ga)) / sin_ga
+    cz_sq = c * c - cx * cx - cy * cy
+    cz = np.sqrt(cz_sq) if cz_sq > 1e-12 * c * c else 0.0
     return np.array([va, vb, [cx, cy, cz]])
 
 
@@ -359,8 +372,9 @@ def cell_from_property(text):
 # ---------------------------------------------------------------------------- PDB
 
 _MODEL_RE = re.compile(rb"^MODEL", re.MULTILINE)
+_ENDMDL_RE = re.compile(rb"^ENDMDL[^\n]*\n?", re.MULTILINE)
 _END_RE = re.compile(rb"^END[ \t\r]*$", re.MULTILINE)
-_ATOMLINE_RE = re.compile(rb"^(?:ATOM  |HETATM)", re.MULTILINE)
+_ATOMLINE_RE = re.compile(rb"^(?:ATOM[ \d]|HETATM)", re.MULTILINE)
 _CRYST1_RE = re.compile(rb"^CRYST1.*$", re.MULTILINE)
 _REMARK_RE = re.compile(rb"^(?:REMARK|TITLE|HEADER).*$", re.MULTILINE)
 if np is not None:
@@ -417,15 +431,22 @@ def _pdb_meta(head):
 
 def _pdb_frame_ranges(mm):
     size = len(mm)
-    models = [m.start() for m in _MODEL_RE.finditer(mm)]
-    if models:
-        ranges = list(zip(models, models[1:] + [size]))
+    endmdls = [m.end() for m in _ENDMDL_RE.finditer(mm)]
+    if endmdls:
+        starts = [0] + endmdls[:-1]
+        ranges = list(zip(starts, endmdls))
+        if endmdls[-1] < size:
+            ranges.append((endmdls[-1], size))
     else:
-        ends = [m.end() for m in _END_RE.finditer(mm)]
-        if len(ends) > 1:
-            ranges = list(zip([0] + ends[:-1], ends))
+        models = [m.start() for m in _MODEL_RE.finditer(mm)]
+        if models:
+            ranges = list(zip(models, models[1:] + [size]))
         else:
-            ranges = [(0, size)]
+            ends = [m.end() for m in _END_RE.finditer(mm)]
+            if len(ends) > 1:
+                ranges = list(zip([0] + ends[:-1], ends))
+            else:
+                ranges = [(0, size)]
     return [r for r in ranges if _ATOMLINE_RE.search(mm, r[0], r[1])]
 
 
@@ -702,7 +723,8 @@ _ENERGY_PROP_RE = re.compile(r"energy|^e$|^etot$|^e_tot$", re.IGNORECASE)
 def _energy_from_props(mol):
     for name in mol.GetPropNames():
         if _ENERGY_PROP_RE.search(name):
-            value = _to_float(mol.GetProp(name).strip().split()[0] or "x")
+            parts = mol.GetProp(name).strip().split()
+            value = _to_float(parts[0]) if parts else None
             if value is not None:
                 return value
     return parse_energy(mol.GetProp("_Name")) if mol.HasProp("_Name") else None

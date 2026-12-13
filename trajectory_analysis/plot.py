@@ -167,6 +167,8 @@ class PainterPlot(QWidget):
 
         legend_y = top + 6
         for k, (s, ps) in enumerate(series):
+            if not ps:
+                continue
             color = QColor(COLORS[k % len(COLORS)])
             pen = QPen(color, 1.6)
             if s.style == "dash":
