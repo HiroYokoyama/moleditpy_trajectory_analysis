@@ -550,6 +550,27 @@ class TrajectoryAnalysisDialog(QDialog):
             self.file_radio.setChecked(True)
             self.load_source()
 
+    def _current_source_key(self):
+        if self.mol_radio.isChecked():
+            return ("molecule", None)
+        return ("file", self.path_edit.text().strip())
+
+    def _clear_result(self):
+        self.result = None
+        self.plot.set_result(None)
+        self.table.clear()
+        self.table.setRowCount(0)
+        self.table.setColumnCount(0)
+        self.summary.clear()
+        self.csv_button.setEnabled(False)
+        self.png_button.setEnabled(False)
+
+    def invalidate_molecule_frames(self):
+        if getattr(self, "_loaded_key", None) == ("molecule", None):
+            self._close_frames()
+            self._clear_result()
+            self.info_label.setText("Nothing loaded.")
+
     def _close_frames(self):
         if self.frames is not None:
             try:
@@ -558,6 +579,7 @@ class TrajectoryAnalysisDialog(QDialog):
                 _log.debug("closing the trajectory failed: %s", exc)
         self.frames = None
         self.topology = None
+        self._loaded_key = None
 
     def load_source(self):
         if self.thread is not None:
@@ -571,7 +593,7 @@ class TrajectoryAnalysisDialog(QDialog):
                     self, TITLE, f"Cannot use the current molecule: {exc}"
                 )
                 return
-            self._loaded((topology, frames, "Current molecule"))
+            self._loaded((topology, frames, "Current molecule", ("molecule", None)))
             return
         path = self.path_edit.text().strip()
         if not path:
@@ -581,20 +603,23 @@ class TrajectoryAnalysisDialog(QDialog):
             QMessageBox.warning(self, TITLE, f"File not found:\n{path}")
             return
 
-        def job(_progress, _cancelled):
+        def job(_progress, cancelled):
             topology, frames = formats.open_trajectory(path)
-            return topology, frames, os.path.basename(path)
+            if cancelled():
+                frames.close()
+                raise analysis.Cancelled()
+            return topology, frames, os.path.basename(path), ("file", path)
 
         self.info_label.setText(f"Indexing {os.path.basename(path)}...")
         self._start(job, self._loaded)
 
     def _loaded(self, payload):
         self._close_frames()
-        self.topology, self.frames, self.source_label = payload
+        self._clear_result()
+        self.topology, self.frames, self.source_label, self._loaded_key = payload
         self.info_label.setText(
             f"{self.source_label}: {describe(self.topology, self.frames)}"
         )
-        self.last_spin.setMaximum(max(0, self.frames.n_frames))
         self._settings_changed()
 
     # ------------------------------------------------------------------- running
@@ -643,9 +668,9 @@ class TrajectoryAnalysisDialog(QDialog):
     def run_analysis(self):
         if self.thread is not None:
             return
-        if self.frames is None:
+        if self.frames is None or getattr(self, "_loaded_key", None) != self._current_source_key():
             self.load_source()
-            if self.frames is None:
+            if self.frames is None or getattr(self, "_loaded_key", None) != self._current_source_key():
                 if self.thread is not None:
                     self.summary.setPlainText(
                         "Loading; press Run again when it is done."
@@ -727,7 +752,17 @@ class TrajectoryAnalysisDialog(QDialog):
 
     def closeEvent(self, event):
         if self.thread is not None:
-            self.thread.cancel()
-            self.thread.wait(5000)
-        self._close_frames()
+            thread = self.thread
+            thread.cancel()
+            if thread.wait(5000):
+                self._close_frames()
+            else:
+                frames = self.frames
+                self.frames = None
+                self.topology = None
+                self._loaded_key = None
+                if frames is not None:
+                    thread.finished.connect(frames.close)
+        else:
+            self._close_frames()
         super().closeEvent(event)

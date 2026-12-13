@@ -184,7 +184,10 @@ def resolve_cell(box, params):
         a, b, c, al, be, ga = (float(v) for v in params.get("custom_cell", [0] * 6))
         if min(a, b, c) <= 0:
             raise AnalysisError("the custom cell needs three positive lengths")
-        return valid_cell(cell_from_parameters(a, b, c, al, be, ga))
+        cell = valid_cell(cell_from_parameters(a, b, c, al, be, ga))
+        if cell is None:
+            raise AnalysisError("the custom cell angles do not form a valid 3D cell")
+        return cell
     return valid_cell(box)
 
 
@@ -315,6 +318,8 @@ def run_rdf(topology, frames, params, progress=None, cancelled=None):
         pa = coords[sel_a]
         pb = coords[sel_b]
         if box is not None:
+            if periodic is False:
+                raise AnalysisError("some frames have a cell and others do not")
             limit = max_minimum_image_distance(box)
             if rmax > limit + 1e-9:
                 raise AnalysisError(
@@ -322,8 +327,10 @@ def run_rdf(topology, frames, params, progress=None, cancelled=None):
                     f"({limit:.3f} A); lower r max for the minimum-image convention"
                 )
             volume = abs(float(np.linalg.det(box)))
-            periodic = True if periodic is None else periodic
+            periodic = True
         else:
+            if periodic is True:
+                raise AnalysisError("some frames have a cell and others do not")
             span = coords.max(axis=0) - coords.min(axis=0)
             volume = float(np.prod(np.maximum(span, 1e-6)))
             periodic = False
@@ -385,6 +392,7 @@ def msd_fft(positions):
     t = positions.shape[0]
     if t < 2:
         return np.zeros(t)
+    positions = positions - positions[0:1]
     sq = (positions * positions).sum(axis=2)  # [T, N]
     sq = np.concatenate([sq, np.zeros((1, sq.shape[1]))])
     q = 2.0 * sq[:t].sum(axis=0)
@@ -430,9 +438,28 @@ def run_msd(topology, frames, params, progress=None, cancelled=None):
         traj -= (com - com[0])[:, None, :]
     msd = msd_fft(traj[:, :, axes])
     spacing, unit = frame_spacing(frames, indices, p["dt"])
+    nonuniform_time_note = None
+    if unit == "ps" and not (p["dt"] and float(p["dt"]) > 0) and len(indices) > 2:
+        file_times = [frames.time(i) for i in indices]
+        if any(t is None for t in file_times):
+            nonuniform_time_note = (
+                "Some frames are missing timestamps; MSD lag times assume uniform "
+                f"spacing ({spacing:g} ps from frames {indices[0] + 1} and {indices[1] + 1})."
+            )
+        else:
+            diffs = np.diff(np.asarray(file_times, dtype=np.float64))
+            if not np.allclose(diffs, spacing, rtol=1e-2, atol=1e-6):
+                nonuniform_time_note = (
+                    "Frame timestamps in the file are non-uniform; MSD assumes uniform "
+                    f"spacing ({spacing:g} ps). Check the trajectory or set dt explicitly."
+                )
     lag = np.arange(len(indices)) * spacing
-    lo = round(float(p["msd_fit_start"]) * (len(indices) - 1))
-    hi = round(float(p["msd_fit_end"]) * (len(indices) - 1))
+    fit_start = float(p["msd_fit_start"])
+    fit_end = float(p["msd_fit_end"])
+    if fit_start >= fit_end:
+        raise AnalysisError("fit start must be less than fit end")
+    lo = round(fit_start * (len(indices) - 1))
+    hi = round(fit_end * (len(indices) - 1))
     lo = max(1, min(lo, len(indices) - 2))
     hi = max(lo + 1, min(hi, len(indices) - 1))
     slope, intercept = np.polyfit(lag[lo : hi + 1], msd[lo : hi + 1], 1)
@@ -441,6 +468,13 @@ def run_msd(topology, frames, params, progress=None, cancelled=None):
     fit = slope * lag + intercept
     xlabel = "Lag time (ps)" if unit == "ps" else "Lag (frames)"
     notes = [_range_note(indices)]
+    if nonuniform_time_note:
+        notes.append(nonuniform_time_note)
+    if p["msd_remove_com"] and 1 < len(sel) < 20 and len(sel) < topology.n_atoms:
+        notes.append(
+            f"COM drift removal on a small selection ({len(sel)} atoms) reduces "
+            f"apparent MSD and D by roughly (N-1)/N = {(len(sel) - 1) / len(sel):.2f}."
+        )
     if periodic:
         notes.append(
             "Coordinates were unwrapped through the cell frame by frame; atoms "
@@ -478,7 +512,7 @@ def run_msd(topology, frames, params, progress=None, cancelled=None):
 # ------------------------------------------------------------------- RMSD / RMSF
 
 
-def _rmsd_setup(topology, frames, p):
+def _rmsd_setup(topology, frames, p, cancelled=None):
     indices = frame_indices(frames.n_frames, p["first"], p["last"], p["stride"])
     sel = _selection(p["rmsd_sel"], topology, "Selection")
     fit_text = str(p.get("rmsd_fit_sel") or "").strip() or p["rmsd_sel"]
@@ -491,20 +525,54 @@ def _rmsd_setup(topology, frames, p):
     if p["rmsd_align"] and len(fit) < 3:
         raise AnalysisError("alignment needs at least three atoms in the fit selection")
     ref_coords, _ = frames.read_frame(ref_index)
+    ref = np.array(ref_coords, dtype=np.float64)
+    unwrap = Unwrapper()
+    if p["unwrap"] and indices and ref_index != indices[0]:
+        if ref_index > indices[0]:
+            # Unwrap along the analysed sequence up to ref_index so ref shares
+            # the same periodic image convention as the unwrapped frames.
+            probe = Unwrapper()
+            for idx in indices:
+                if cancelled is not None and cancelled():
+                    raise Cancelled()
+                if idx > ref_index:
+                    break
+                c, raw_box = frames.read_frame(idx)
+                u = probe(c, resolve_cell(raw_box, p))
+                if idx == ref_index:
+                    ref = u
+                    break
+            else:
+                c, raw_box = frames.read_frame(ref_index)
+                ref = probe(c, resolve_cell(raw_box, p))
+        else:
+            # ref_index precedes indices[0]: advance the unwrapper from ref_index
+            # to just before indices[0] so indices[0] starts in ref's image frame.
+            step = max(1, int(p["stride"]))
+            lead = list(range(ref_index, indices[0], step))
+            for idx in lead:
+                if cancelled is not None and cancelled():
+                    raise Cancelled()
+                c, raw_box = frames.read_frame(idx)
+                u = unwrap(c, resolve_cell(raw_box, p))
+                if idx == ref_index:
+                    ref = u
     return (
         indices,
         sel,
         fit,
         fit_text,
         ref_index,
-        np.array(ref_coords, dtype=np.float64),
+        ref,
+        unwrap,
     )
 
 
 def run_rmsd(topology, frames, params, progress=None, cancelled=None):
     p = merged_params(params)
-    indices, sel, fit, fit_text, ref_index, ref = _rmsd_setup(topology, frames, p)
-    unwrap = Unwrapper()
+    indices, sel, fit, fit_text, ref_index, ref, unwrap = _rmsd_setup(
+        topology, frames, p, cancelled
+    )
     values = np.empty(len(indices))
     for k, _index, coords, box in _iterate(frames, indices, p, progress, cancelled):
         if p["unwrap"]:
@@ -534,8 +602,10 @@ def run_rmsd(topology, frames, params, progress=None, cancelled=None):
 
 def run_rmsf(topology, frames, params, progress=None, cancelled=None):
     p = merged_params(params)
-    indices, sel, fit, fit_text, ref_index, ref = _rmsd_setup(topology, frames, p)
-    unwrap = Unwrapper()
+    indices, sel, fit, fit_text, ref_index, ref, unwrap = _rmsd_setup(
+        topology, frames, p, cancelled
+    )
+    origin = None
     total = np.zeros((len(sel), 3))
     total_sq = np.zeros(len(sel))
     for _k, _index, coords, box in _iterate(frames, indices, p, progress, cancelled):
@@ -544,8 +614,11 @@ def run_rmsf(topology, frames, params, progress=None, cancelled=None):
         if p["rmsd_align"]:
             coords = superpose(coords, fit, ref[fit])
         x = coords[sel]
-        total += x
-        total_sq += (x * x).sum(axis=1)
+        if origin is None:
+            origin = x.copy()
+        dx = x - origin
+        total += dx
+        total_sq += (dx * dx).sum(axis=1)
     n = len(indices)
     mean = total / n
     rmsf = np.sqrt(np.maximum(total_sq / n - (mean * mean).sum(axis=1), 0.0))
@@ -593,9 +666,11 @@ def run_rg(topology, frames, params, progress=None, cancelled=None):
     p = merged_params(params)
     indices = frame_indices(frames.n_frames, p["first"], p["last"], p["stride"])
     sel = _selection(p["rg_sel"], topology, "Selection")
-    w = topology.masses()[sel] if p["rg_mass_weighted"] else np.ones(len(sel))
+    mass_weighted = bool(p["rg_mass_weighted"])
+    w = topology.masses()[sel] if mass_weighted else np.ones(len(sel))
     if w.sum() <= 0:
         w = np.ones(len(sel))
+        mass_weighted = False
     unwrap = Unwrapper()
     values = np.empty(len(indices))
     for k, _index, coords, box in _iterate(frames, indices, p, progress, cancelled):
@@ -606,7 +681,7 @@ def run_rg(topology, frames, params, progress=None, cancelled=None):
         d = x - centre
         values[k] = np.sqrt((w * (d * d).sum(axis=1)).sum() / w.sum())
     times, xlabel = time_axis(frames, indices, p["dt"])
-    kind = "mass-weighted" if p["rg_mass_weighted"] else "geometric"
+    kind = "mass-weighted" if mass_weighted else "geometric"
     summary = (
         f"{kind.capitalize()} radius of gyration of '{p['rg_sel']}' ({len(sel)} atoms): "
         f"mean {values.mean():.4f} A, std {values.std():.4f} A, "
@@ -649,7 +724,9 @@ def run_density(topology, frames, params, progress=None, cancelled=None):
     cached = []
     for _k, _index, coords, box in _iterate(frames, indices, p, progress, cancelled):
         x = coords[sel]
-        if box is not None and periodic is not False:
+        if box is not None:
+            if periodic is False:
+                raise AnalysisError("some frames have a cell and others do not")
             periodic = True
             frac = (x @ np.linalg.inv(box))[:, axis]
             frac -= np.floor(frac)
@@ -732,7 +809,7 @@ def run_energy(topology, frames, params, progress=None, cancelled=None):
         values.append(frames.energy(index))
         if progress is not None:
             progress(k + 1, len(indices))
-    found = [i for i, v in enumerate(values) if v is not None]
+    found = [i for i, v in enumerate(values) if v is not None and np.isfinite(v)]
     if not found:
         raise AnalysisError(
             "no per-frame energies were found in this file (looked for "
