@@ -1,5 +1,7 @@
 # Trajectory Analysis for MoleditPy
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25159103.svg)](https://doi.org/10.5281/zenodo.25159103)
+
 A [MoleditPy](https://github.com/HiroYokoyama/python_molecular_editor) plugin that analyses
 molecular dynamics trajectories and conformer ensembles:
 
