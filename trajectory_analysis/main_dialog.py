@@ -88,8 +88,10 @@ def describe(topology, frames):
     if frames.time(0) is not None:
         unit = frames.time_unit(0)
         parts.append("frame times found" + (f", read as {unit}" if unit else ""))
-    return "; ".join(parts)
-
+    if topology.guessed:
+        parts.append("elements guessed from the atom names")
+    text = "; ".join(parts)
+    return " ".join([text + ".", *frames.notes]) if frames.notes else text
 
 
 def _scrolled_column(page):
@@ -181,7 +183,7 @@ class TrajectoryAnalysisDialog(QDialog):
         self.last_spin = _ispin(0, 10**9)
         self.last_spin.setSpecialValueText("last")
         self.stride_spin = _ispin(1, 10**6)
-        self.dt_spin = _dspin(0.0, 1e9, 4, 1.0, " ps")
+        self.dt_spin = _dspin(0.0, 1e9, 6, 1.0, " ps")
         self.dt_spin.setSpecialValueText("from file / frame number")
         fl.addRow("First frame:", self.first_spin)
         fl.addRow("Last frame:", self.last_spin)
@@ -464,15 +466,21 @@ class TrajectoryAnalysisDialog(QDialog):
             self.msd_com.setChecked(bool(p["msd_remove_com"]))
             self.msd_fit_start.setValue(float(p["msd_fit_start"]))
             self.msd_fit_end.setValue(float(p["msd_fit_end"]))
-            for sel, fit, ref, align, unwrap in self.rmsd_widgets.values():
-                sel.setText(p["rmsd_sel"])
-                fit.setText(p["rmsd_fit_sel"])
-                ref.setValue(int(p["rmsd_ref"]))
-                align.setChecked(bool(p["rmsd_align"]))
-                unwrap.setChecked(bool(p["unwrap"]))
+            pages = settings.get("pages")
+            pages = pages if isinstance(pages, dict) else {}
+            for key, (sel, fit, ref, align, unwrap) in self.rmsd_widgets.items():
+                page = pages.get(key)
+                q = {**p, **page} if isinstance(page, dict) else p
+                sel.setText(q["rmsd_sel"])
+                fit.setText(q["rmsd_fit_sel"])
+                ref.setValue(int(q["rmsd_ref"]))
+                align.setChecked(bool(q["rmsd_align"]))
+                unwrap.setChecked(bool(q["unwrap"]))
             self.rg_sel.setText(p["rg_sel"])
             self.rg_mass.setChecked(bool(p["rg_mass_weighted"]))
-            self.rg_unwrap.setChecked(bool(p["unwrap"]))
+            page = pages.get("rg")
+            q = {**p, **page} if isinstance(page, dict) else p
+            self.rg_unwrap.setChecked(bool(q["unwrap"]))
             self.dens_sel.setText(p["dens_sel"])
             self._set_combo(self.dens_axis, p["dens_axis"])
             self.dens_bins.setValue(int(p["dens_bins"]))
@@ -487,11 +495,23 @@ class TrajectoryAnalysisDialog(QDialog):
 
     def read_settings(self):
         kind = self.current_kind()
-        rsel, rfit, rref, ralign, runwrap = self.rmsd_widgets[
-            "rmsf" if kind == "rmsf" else "rmsd"
-        ]
-        unwrap = self.rg_unwrap.isChecked() if kind == "rg" else runwrap.isChecked()
+        # RMSD, RMSF and Rg have fields of their own for the same parameters: each page
+        # is kept, and the parameters of the run come from the page in front.
+        pages = {
+            key: {
+                "rmsd_sel": sel.text().strip() or "all",
+                "rmsd_fit_sel": fit.text().strip(),
+                "rmsd_ref": ref.value(),
+                "rmsd_align": align.isChecked(),
+                "unwrap": unwrap.isChecked(),
+            }
+            for key, (sel, fit, ref, align, unwrap) in self.rmsd_widgets.items()
+        }
+        pages["rg"] = {"unwrap": self.rg_unwrap.isChecked()}
         return {
+            **pages["rmsd"],
+            **pages.get(kind, {}),
+            "pages": pages,
             "source": "file" if self.file_radio.isChecked() else "molecule",
             "path": self.path_edit.text().strip(),
             "analysis": kind,
@@ -510,11 +530,6 @@ class TrajectoryAnalysisDialog(QDialog):
             "msd_remove_com": self.msd_com.isChecked(),
             "msd_fit_start": self.msd_fit_start.value(),
             "msd_fit_end": self.msd_fit_end.value(),
-            "rmsd_sel": rsel.text().strip() or "all",
-            "rmsd_fit_sel": rfit.text().strip(),
-            "rmsd_ref": rref.value(),
-            "rmsd_align": ralign.isChecked(),
-            "unwrap": unwrap,
             "rg_sel": self.rg_sel.text().strip() or "all",
             "rg_mass_weighted": self.rg_mass.isChecked(),
             "dens_sel": self.dens_sel.text().strip() or "all",
@@ -586,15 +601,8 @@ class TrajectoryAnalysisDialog(QDialog):
         if self.thread is not None:
             return
         if self.mol_radio.isChecked():
-            mol = self.get_molecule() if self.get_molecule is not None else None
-            try:
-                topology, frames = formats.from_rdkit(mol)
-            except (formats.FormatError, AttributeError) as exc:
-                QMessageBox.warning(
-                    self, TITLE, f"Cannot use the current molecule: {exc}"
-                )
-                return
-            self._loaded((topology, frames, "Current molecule", ("molecule", None)))
+            if self._load_molecule():
+                self._settings_changed()
             return
         path = self.path_edit.text().strip()
         if not path:
@@ -614,14 +622,28 @@ class TrajectoryAnalysisDialog(QDialog):
         self.info_label.setText(f"Indexing {os.path.basename(path)}...")
         self._start(job, self._loaded)
 
+    def _load_molecule(self):
+        """Take the molecule as it is in the editor now; False when there is none."""
+        mol = self.get_molecule() if self.get_molecule is not None else None
+        try:
+            topology, frames = formats.from_rdkit(mol)
+        except (formats.FormatError, AttributeError) as exc:
+            QMessageBox.warning(self, TITLE, f"Cannot use the current molecule: {exc}")
+            return False
+        self._show_source((topology, frames, "Current molecule", ("molecule", None)))
+        return True
+
     def _loaded(self, payload):
+        self._show_source(payload)
+        self._settings_changed()
+
+    def _show_source(self, payload):
         self._close_frames()
         self._clear_result()
         self.topology, self.frames, self.source_label, self._loaded_key = payload
         self.info_label.setText(
             f"{self.source_label}: {describe(self.topology, self.frames)}"
         )
-        self._settings_changed()
 
     # ------------------------------------------------------------------- running
 
@@ -669,9 +691,19 @@ class TrajectoryAnalysisDialog(QDialog):
     def run_analysis(self):
         if self.thread is not None:
             return
-        if self.frames is None or getattr(self, "_loaded_key", None) != self._current_source_key():
+        if self.mol_radio.isChecked():
+            # Read again on every run: the molecule may have been edited since.
+            if not self._load_molecule():
+                return
+        elif (
+            self.frames is None
+            or getattr(self, "_loaded_key", None) != self._current_source_key()
+        ):
             self.load_source()
-            if self.frames is None or getattr(self, "_loaded_key", None) != self._current_source_key():
+            if (
+                self.frames is None
+                or getattr(self, "_loaded_key", None) != self._current_source_key()
+            ):
                 if self.thread is not None:
                     self.summary.setPlainText(
                         "Loading; press Run again when it is done."
@@ -703,8 +735,10 @@ class TrajectoryAnalysisDialog(QDialog):
                 if isinstance(value, str):
                     text_value = value
                 else:
+                    # Energies differ in digits far behind the first six.
+                    digits = 12 if result.columns[c] == "energy" else 6
                     try:
-                        text_value = f"{float(value):.6g}"
+                        text_value = f"{float(value):.{digits}g}"
                     except (TypeError, ValueError):
                         text_value = str(value)
                 self.table.setItem(r, c, QTableWidgetItem(text_value))

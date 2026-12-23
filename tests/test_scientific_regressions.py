@@ -134,3 +134,59 @@ def test_energy_all_nan_raises_analysis_error():
     frames = formats.ArrayFrames([np.zeros((1, 3))], [None], energies=[float("nan")])
     with pytest.raises(analysis.AnalysisError, match="no per-frame energies"):
         analysis.run_energy(topo, frames, {})
+
+
+@pytest.mark.parametrize("ref", [4, 6])
+def test_rmsd_reference_between_the_analysed_frames_is_unwrapped(ref):
+    box = np.diag([10.0, 10.0, 10.0])
+    shape = np.array([[8.0, 5.0, 5.0], [9.0, 5.0, 5.0], [8.0, 6.0, 5.0]])
+    coords = [(shape + [0.5 * i, 0, 0]) % 10.0 for i in range(8)]
+    topo = formats.Topology(["O", "H", "H"])
+    frames = formats.ArrayFrames(coords, [box] * len(coords))
+    params = {"rmsd_ref": ref, "stride": 2, "rmsd_sel": "all"}
+    res = analysis.run_rmsd(topo, frames, params)
+    assert np.allclose(np.asarray(res.rows)[:, 2], 0.0, atol=1e-9)
+    res = analysis.run_rmsd(topo, frames, {**params, "rmsd_align": False})
+    expected = [abs(i - (ref - 1)) * 0.5 for i in (0, 2, 4, 6)]
+    assert np.allclose(np.asarray(res.rows)[:, 2], expected, atol=1e-9)
+
+
+def test_a_changing_cell_does_not_stretch_molecules():
+    """A rigid molecule crosses a face many times, one atom after the other."""
+    shape = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.5, 0.0]])
+    coords, boxes = [], []
+    for i in range(200):
+        length = 20.0 + np.sin(0.9 * i)
+        coords.append((shape + [0.5 + 1.1 * i, 3.0, 3.0]) % length)
+        boxes.append(np.eye(3) * length)
+    topo = formats.Topology(["C", "O", "H"])
+    frames = formats.ArrayFrames(coords, boxes)
+    rg = np.asarray(analysis.run_rg(topo, frames, {}).rows)[:, 2]
+    assert np.allclose(rg, rg[0], atol=1e-9)
+    params = {"rmsd_sel": "all"}
+    rmsd = np.asarray(analysis.run_rmsd(topo, frames, params).rows)[:, 2]
+    assert np.allclose(rmsd, 0.0, atol=1e-6)
+    rmsf = [row[-1] for row in analysis.run_rmsf(topo, frames, params).rows]
+    assert np.allclose(rmsf, 0.0, atol=1e-6)
+
+
+def test_guessed_and_missing_masses_are_noted():
+    topo = formats.Topology(["Si", "O", "M"], ["SI", "O1", "MW"], guessed=True)
+    coords = np.array([[[0.0, 0, 0], [1.6, 0, 0], [3.0, 0, 0]]] * 3)
+    frames = formats.ArrayFrames(coords, default_box=np.eye(3) * 10)
+    for kind in ("rg", "density", "msd"):
+        text = " ".join(analysis.run(kind, topo, frames, {}).notes)
+        if kind != "msd":  # one molecule only: no drift is removed, no mass is used
+            assert "1 atoms have no known mass and count as 0: MW" in text
+            assert "guessed from the atom names: M 1, O 1, Si 1" in text
+    named = formats.Topology(["Si", "O", "O"])
+    assert analysis.mass_notes(named, np.arange(3)) == []
+
+
+def test_energies_keep_their_digits():
+    values = [-2500.12345678, -2500.12345612]
+    frames = formats.ArrayFrames(np.zeros((2, 1, 3)), energies=values)
+    result = analysis.run_energy(formats.Topology(["C"]), frames, {})
+    rows = result.csv_text().splitlines()[-2:]
+    assert [float(row.split(",")[-1]) for row in rows] == values
+    assert "-2500.12345678 (frame 1)" in result.summary

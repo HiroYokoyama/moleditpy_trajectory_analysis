@@ -30,6 +30,7 @@ A2_PER_PS_TO_CM2_PER_S = 1e-4
 # together.  Metals and ions are left out, so a coordination shell is no molecule.
 _BOND_RADII = {
     "H": 0.31,
+    "D": 0.31,
     "B": 0.84,
     "C": 0.76,
     "N": 0.71,
@@ -146,7 +147,7 @@ def _csv_cell(value):
     if isinstance(value, float) or (np is not None and isinstance(value, np.floating)):
         if not np.isfinite(value):
             return ""
-        return f"{float(value):.8g}"
+        return f"{float(value):.12g}"
     text = str(value)
     if any(ch in text for ch in ',"\n'):
         text = '"' + text.replace('"', '""') + '"'
@@ -302,6 +303,57 @@ class Unwrapper:
         self.previous = coords
         self.current = self.current + step
         return self.current
+
+
+class ImageUnwrapper:
+    """Follow atoms through the cell by counting the faces each one has crossed.
+
+    Every atom stands at one of its periodic images in the cell of the frame itself,
+    so the distances inside a molecule stay right when the box changes size.
+    Unwrapper adds up displacements instead, as a mean square displacement needs;
+    atoms of a molecule that cross in different frames then drift apart by the
+    change of the box.
+    """
+
+    def __init__(self):
+        self.previous = None
+        self.images = None
+
+    def __call__(self, coords, box):
+        if box is None:
+            self.previous = None
+            return coords
+        frac = coords @ np.linalg.inv(box)
+        if self.images is None:
+            self.images = np.zeros_like(frac)
+        if self.previous is not None:
+            self.images = self.images - np.round(frac - self.previous)
+        self.previous = frac
+        return coords + self.images @ box
+
+
+def mass_notes(topology, indices):
+    """Notes on masses that rest on guessed elements or are missing."""
+    notes = []
+    masses = topology.masses()
+    missing = sorted({topology.names[i] for i in indices if masses[i] <= 0})
+    if missing:
+        shown = ", ".join(missing[:8]) + (", ..." if len(missing) > 8 else "")
+        count = int((masses[indices] <= 0).sum())
+        notes.append(
+            f"{count} atoms have no known mass and count as 0: {shown}. This is right "
+            "for virtual sites only."
+        )
+    if topology.guessed:
+        counts = {}
+        for i in indices:
+            counts[topology.symbols[i]] = counts.get(topology.symbols[i], 0) + 1
+        found = ", ".join(f"{s} {n}" for s, n in sorted(counts.items()))
+        notes.append(
+            f"The file does not name all elements; they and the masses were guessed "
+            f"from the atom names: {found}."
+        )
+    return notes
 
 
 def _iterate(frames, indices, params, progress, cancelled):
@@ -591,6 +643,8 @@ def run_msd(topology, frames, params, progress=None, cancelled=None):
         notes.append(nonuniform_time_note)
     if drift_note:
         notes.append(drift_note)
+    if remove_drift:
+        notes += mass_notes(topology, np.arange(topology.n_atoms))
     if periodic:
         notes.append(
             "Coordinates were unwrapped through the cell frame by frame; atoms "
@@ -642,24 +696,16 @@ def _rmsd_setup(topology, frames, p, cancelled=None):
         raise AnalysisError("alignment needs at least three atoms in the fit selection")
     ref_coords, _ = frames.read_frame(ref_index)
     ref = np.array(ref_coords, dtype=np.float64)
-    unwrap = Unwrapper()
+    unwrap = ImageUnwrapper()
     if p["unwrap"] and indices and ref_index != indices[0]:
         if ref_index > indices[0]:
             # Unwrap along the analysed sequence up to ref_index so ref shares
             # the same periodic image convention as the unwrapped frames.
-            probe = Unwrapper()
-            for idx in indices:
+            probe = ImageUnwrapper()
+            for idx in [i for i in indices if i < ref_index] + [ref_index]:
                 if cancelled is not None and cancelled():
                     raise Cancelled()
-                if idx > ref_index:
-                    break
                 c, raw_box = frames.read_frame(idx)
-                u = probe(c, resolve_cell(raw_box, p))
-                if idx == ref_index:
-                    ref = u
-                    break
-            else:
-                c, raw_box = frames.read_frame(ref_index)
                 ref = probe(c, resolve_cell(raw_box, p))
         else:
             # ref_index precedes indices[0]: advance the unwrapper from ref_index
@@ -787,7 +833,7 @@ def run_rg(topology, frames, params, progress=None, cancelled=None):
     if w.sum() <= 0:
         w = np.ones(len(sel))
         mass_weighted = False
-    unwrap = Unwrapper()
+    unwrap = ImageUnwrapper()
     values = np.empty(len(indices))
     for k, _index, coords, box in _iterate(frames, indices, p, progress, cancelled):
         x = coords[sel]
@@ -811,7 +857,11 @@ def run_rg(topology, frames, params, progress=None, cancelled=None):
         columns=["frame", xlabel.split(" (")[0].lower().replace(" ", "_"), "rg_A"],
         rows=np.column_stack([np.asarray(indices) + 1, times, values]),
         summary=summary,
-        notes=[_range_note(indices), *time_notes(frames, indices, p["dt"])],
+        notes=[
+            _range_note(indices),
+            *time_notes(frames, indices, p["dt"]),
+            *(mass_notes(topology, sel) if mass_weighted else []),
+        ],
     )
 
 
@@ -862,6 +912,8 @@ def run_density(topology, frames, params, progress=None, cancelled=None):
             hi = values.max() if hi is None else max(hi, values.max())
     n = len(indices)
     notes = [_range_note(indices)]
+    if mass_kind:
+        notes += mass_notes(topology, sel)
     if periodic:
         height = height_sum / n
         volume = volume_sum / n
@@ -941,9 +993,9 @@ def run_energy(topology, frames, params, progress=None, cancelled=None):
     finite = energies[np.isfinite(energies)]
     lowest = indices[int(np.nanargmin(energies))] + 1
     summary = (
-        f"{len(found)} of {len(indices)} frames carry an energy. Mean {finite.mean():.8g}, "
-        f"std {finite.std():.4g}, min {finite.min():.8g} (frame {lowest}), "
-        f"max {finite.max():.8g}. Units are whatever the file uses."
+        f"{len(found)} of {len(indices)} frames carry an energy. Mean {finite.mean():.12g}, "
+        f"std {finite.std():.4g}, min {finite.min():.12g} (frame {lowest}), "
+        f"max {finite.max():.12g}. Units are whatever the file uses."
     )
     mask = np.isfinite(energies)
     return Result(
@@ -972,4 +1024,6 @@ RUNNERS = {
 def run(kind, topology, frames, params, progress=None, cancelled=None):
     if kind not in RUNNERS:
         raise AnalysisError(f"unknown analysis {kind!r}")
-    return RUNNERS[kind](topology, frames, params, progress, cancelled)
+    result = RUNNERS[kind](topology, frames, params, progress, cancelled)
+    result.notes.extend(frames.notes)
+    return result
