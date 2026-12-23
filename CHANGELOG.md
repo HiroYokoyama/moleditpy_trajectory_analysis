@@ -15,7 +15,8 @@
   a third too low. The drift of the whole system is subtracted now. When one selected
   molecule holds more than 10 % of the mass in the file, that drift cannot be told from
   its diffusion; nothing is removed then, and the result says so. Run MSD again for such
-  selections. The selection `all` in a large system does not change.
+  selections. The selection `all` in a large system does not change, unless it holds such
+  a heavy molecule (a protein in a small water box).
 
 ## 0.1.6 — 2026-12-14
 
