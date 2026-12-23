@@ -36,7 +36,9 @@ Open **Analysis > Trajectory Analysis...**.
    conformers of the molecule in the editor (each conformer is one frame).
 2. **Frames and time**: first and last frame (1-based), stride, and the time between two
    frames of the file in ps. With 0 the plugin uses times written in the file (GROMACS
-   `t=` titles) or frame numbers.
+   `t=` titles in ps, CP2K titles in fs, or a number followed by `fs`, `ps` or `ns`) or
+   frame numbers. The result says which unit was read; an XYZ time without a unit is
+   taken as ps.
 3. **Periodic cell**: by default the cell comes from the file (PDB `CRYST1`, GRO box line,
    extended-XYZ `Lattice=`) or, for the current molecule, from its `moleditpy_cell`
    property (set by the MD System Builder). A custom cell can be entered, or periodicity
@@ -52,7 +54,7 @@ Open **Analysis > Trajectory Analysis...**.
 |---|---|---|---|
 | PDB / ENT | `MODEL` records (or `END`-separated blocks) | `CRYST1` | residues, REMARK energies |
 | GRO | concatenated frames | box line, triclinic included | residues, `t=` times |
-| XYZ | concatenated frames | extended-XYZ `Lattice="..."` | comment-line energies |
+| XYZ | concatenated frames | extended-XYZ `Lattice="..."` | comment-line energies and times |
 | SDF | records of the same molecule | none | energy properties |
 
 PDB, GRO and XYZ files are memory-mapped and indexed by frame, so a frame is read only when
@@ -81,7 +83,9 @@ Combine with `and`, `or`, `not` and parentheses, e.g. `resname SOL and not hydro
 - **MSD**: coordinates are unwrapped frame by frame through the cell, so atoms must move less
   than half a cell width between analysed frames (keep the stride small). The diffusion
   coefficient is slope / (2 d) for d dimensions, reported in Å²/ps and 10⁻⁵ cm²/s.
-  Centre-of-mass drift of the selection is removed by default.
+  Centre-of-mass drift of the whole system (all atoms, mass-weighted) is removed by
+  default. It is left in, with a note, when one selected molecule holds more than 10 % of
+  the mass in the file, because the drift then cannot be told from its diffusion.
 - **RMSD / RMSF / Rg**: *Follow atoms through the cell* unwraps the trajectory from the first
   analysed frame, which assumes the molecules are whole in that frame. RMSF is computed
   around the mean aligned position.

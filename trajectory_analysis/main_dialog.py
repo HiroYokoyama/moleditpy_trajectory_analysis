@@ -86,7 +86,8 @@ def describe(topology, frames):
     if frames.energy(0) is not None:
         parts.append("per-frame energies found")
     if frames.time(0) is not None:
-        parts.append("frame times found")
+        unit = frames.time_unit(0)
+        parts.append("frame times found" + (f", read as {unit}" if unit else ""))
     return "; ".join(parts)
 
 
@@ -324,7 +325,7 @@ class TrajectoryAnalysisDialog(QDialog):
         self.msd_dims = QComboBox()
         for d in ("xyz", "xy", "xz", "yz", "x", "y", "z"):
             self.msd_dims.addItem(d, d)
-        self.msd_com = QCheckBox("Remove centre-of-mass drift of the selection")
+        self.msd_com = QCheckBox("Remove centre-of-mass drift of the whole system")
         self.msd_fit_start = _dspin(0.0, 1.0, 2, 0.05)
         self.msd_fit_end = _dspin(0.0, 1.0, 2, 0.05)
         f.addRow("Selection:", self.msd_sel)

@@ -26,6 +26,32 @@ AMU_PER_A3_TO_G_PER_CM3 = 1.66053906660
 # 1 Angstrom^2 / ps = 1e-4 cm^2 / s = 1e-8 m^2 / s
 A2_PER_PS_TO_CM2_PER_S = 1e-4
 
+# Covalent radii (Angstrom, Cordero 2008) of the elements that hold molecules
+# together.  Metals and ions are left out, so a coordination shell is no molecule.
+_BOND_RADII = {
+    "H": 0.31,
+    "B": 0.84,
+    "C": 0.76,
+    "N": 0.71,
+    "O": 0.66,
+    "F": 0.57,
+    "Si": 1.11,
+    "P": 1.07,
+    "S": 1.05,
+    "Cl": 1.02,
+    "Ge": 1.20,
+    "As": 1.19,
+    "Se": 1.20,
+    "Br": 1.20,
+    "Sb": 1.39,
+    "Te": 1.38,
+    "I": 1.39,
+}
+_BOND_TOLERANCE = 0.3
+# Drift is removed only while no selected molecule holds more of the total mass.
+# Above that, the motion of the system is mostly the diffusion of that molecule.
+MAX_DRIFT_SHARE = 0.1
+
 ANALYSES = (
     ("rdf", "Radial distribution function g(r)"),
     ("msd", "Mean square displacement / diffusion"),
@@ -158,6 +184,20 @@ def time_axis(frames, indices, dt):
     if indices and all(t is not None for t in times):
         return np.asarray(times, dtype=np.float64), "Time (ps, from file)"
     return np.asarray(indices, dtype=np.float64) + 1.0, "Frame"
+
+
+def time_notes(frames, indices, dt):
+    """A note with the unit in which the file times were read, when they are used."""
+    if (dt and dt > 0) or any(frames.time(i) is None for i in indices):
+        return []
+    unit = frames.time_unit(indices[0])
+    if unit is None:
+        return []
+    note = f"Times come from the file, read as {unit}"
+    spacing, kind = frame_spacing(frames, indices, dt)
+    if kind == "ps":
+        note += f"; {spacing:g} ps between analysed frames"
+    return [note + ". Set the time per file frame if this is wrong."]
 
 
 def frame_spacing(frames, indices, dt):
@@ -408,6 +448,50 @@ def msd_fft(positions):
     return np.maximum((s1 - 2.0 * s2).mean(axis=1), 0.0)
 
 
+def molecule_labels(symbols, coords, box):
+    """A molecule number for every atom, from the bond distances in one frame."""
+    labels = np.arange(len(symbols))
+    radii = np.array([_BOND_RADII.get(s, 0.0) for s in symbols])
+    atoms = np.flatnonzero(radii)
+    if len(atoms) < 2:
+        return labels
+    x, r = coords[atoms], radii[atoms]
+    cutoff = 2.0 * r.max() + _BOND_TOLERANCE
+    if box is None:
+        # A box with a margin wider than the cutoff has no contacts through its faces.
+        x = x - x.min(axis=0)
+        box = np.diag(x.max(axis=0) + 2.0 * cutoff)
+    # Linked cells: only atoms in neighbouring cells of one cutoff can be bonded.
+    n = np.clip(cell_widths(box) // cutoff, 1, 2**20).astype(np.int64)
+    cell = np.floor(x @ np.linalg.inv(box) * n).astype(np.int64) % n
+    keys = (cell[:, 0] * n[1] + cell[:, 1]) * n[2] + cell[:, 2]
+    order = np.argsort(keys)
+    keys = keys[order]
+    parent = list(range(len(atoms)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for shift in np.ndindex(3, 3, 3):
+        near = (cell + np.array(shift) - 1) % n
+        near = (near[:, 0] * n[1] + near[:, 1]) * n[2] + near[:, 2]
+        first = np.searchsorted(keys, near, "left")
+        count = np.searchsorted(keys, near, "right") - first
+        i = np.repeat(np.arange(len(atoms)), count)
+        offset = np.arange(len(i)) - np.repeat(np.cumsum(count) - count, count)
+        j = order[np.repeat(first, count) + offset]
+        i, j = i[i < j], j[i < j]
+        d = minimum_image(x[j] - x[i], box)
+        bonded = (d * d).sum(axis=1) < (r[i] + r[j] + _BOND_TOLERANCE) ** 2
+        for a, b in zip(i[bonded].tolist(), j[bonded].tolist()):
+            parent[root(a)] = root(b)
+    labels[atoms] = atoms[[root(i) for i in range(len(atoms))]]
+    return labels
+
+
 def run_msd(topology, frames, params, progress=None, cancelled=None):
     p = merged_params(params)
     indices = frame_indices(frames.n_frames, p["first"], p["last"], p["stride"])
@@ -425,16 +509,50 @@ def run_msd(topology, frames, params, progress=None, cancelled=None):
             f"MSD of {len(sel)} atoms over {len(indices)} frames needs "
             f"{needed / 1024**3:.1f} GB; select fewer atoms or use a larger stride"
         )
-    masses = topology.masses()[sel]
+    # The drift is that of all atoms.  The centre of mass of the selection alone
+    # moves by diffusion: for one solute it is the very motion to be measured.
+    remove_drift = bool(p["msd_remove_com"])
+    drift_note = None
+    if remove_drift:
+        weights = topology.masses()
+        if weights.sum() <= 0:
+            weights = np.ones(topology.n_atoms)
+        weights = weights / weights.sum()
+        com = np.empty((len(indices), 3))
     unwrap = Unwrapper()
     traj = np.empty((len(indices), len(sel), 3))
     periodic = False
     for k, _index, coords, box in _iterate(frames, indices, p, progress, cancelled):
         periodic = periodic or box is not None
-        traj[k] = unwrap(coords[sel], box)
-    if p["msd_remove_com"] and len(sel) > 1:
-        w = masses if masses.sum() > 0 else np.ones(len(sel))
-        com = (traj * w[None, :, None]).sum(axis=1) / w.sum()
+        if k == 0 and remove_drift:
+            labels = molecule_labels(topology.symbols, coords, box)
+            shares = np.bincount(labels, weights=weights)
+            share = float(shares[labels[sel]].max())
+            if share > MAX_DRIFT_SHARE + 1e-9:
+                remove_drift = False
+                drift_note = (
+                    "Centre-of-mass drift was not removed: one selected molecule has "
+                    f"{100 * share:.0f} % of the mass in the file, so the drift of the "
+                    "system cannot be told from the diffusion of that molecule."
+                )
+            else:
+                drift_note = (
+                    "Centre-of-mass drift of the whole system "
+                    f"({topology.n_atoms} atoms) was removed."
+                )
+                if share > 0.02:
+                    drift_note += (
+                        f" The heaviest selected molecule has {100 * share:.0f} % of "
+                        "the mass, so its D can come out too low by up to about "
+                        f"{200 * share:.0f} %."
+                    )
+        if remove_drift:
+            coords = unwrap(coords, box)
+            com[k] = weights @ coords
+            traj[k] = coords[sel]
+        else:
+            traj[k] = unwrap(coords[sel], box)
+    if remove_drift:
         traj -= (com - com[0])[:, None, :]
     msd = msd_fft(traj[:, :, axes])
     spacing, unit = frame_spacing(frames, indices, p["dt"])
@@ -468,13 +586,11 @@ def run_msd(topology, frames, params, progress=None, cancelled=None):
     fit = slope * lag + intercept
     xlabel = "Lag time (ps)" if unit == "ps" else "Lag (frames)"
     notes = [_range_note(indices)]
+    notes += time_notes(frames, indices, p["dt"])
     if nonuniform_time_note:
         notes.append(nonuniform_time_note)
-    if p["msd_remove_com"] and 1 < len(sel) < 20 and len(sel) < topology.n_atoms:
-        notes.append(
-            f"COM drift removal on a small selection ({len(sel)} atoms) reduces "
-            f"apparent MSD and D by roughly (N-1)/N = {(len(sel) - 1) / len(sel):.2f}."
-        )
+    if drift_note:
+        notes.append(drift_note)
     if periodic:
         notes.append(
             "Coordinates were unwrapped through the cell frame by frame; atoms "
@@ -596,7 +712,7 @@ def run_rmsd(topology, frames, params, progress=None, cancelled=None):
         columns=["frame", xlabel.split(" (")[0].lower().replace(" ", "_"), "rmsd_A"],
         rows=np.column_stack([np.asarray(indices) + 1, times, values]),
         summary=summary,
-        notes=[_range_note(indices)],
+        notes=[_range_note(indices), *time_notes(frames, indices, p["dt"])],
     )
 
 
@@ -695,7 +811,7 @@ def run_rg(topology, frames, params, progress=None, cancelled=None):
         columns=["frame", xlabel.split(" (")[0].lower().replace(" ", "_"), "rg_A"],
         rows=np.column_stack([np.asarray(indices) + 1, times, values]),
         summary=summary,
-        notes=[_range_note(indices)],
+        notes=[_range_note(indices), *time_notes(frames, indices, p["dt"])],
     )
 
 
@@ -838,7 +954,7 @@ def run_energy(topology, frames, params, progress=None, cancelled=None):
         columns=["frame", xlabel.split(" (")[0].lower().replace(" ", "_"), "energy"],
         rows=np.column_stack([np.asarray(indices) + 1, times, energies]),
         summary=summary,
-        notes=[_range_note(indices)],
+        notes=[_range_note(indices), *time_notes(frames, indices, p["dt"])],
     )
 
 
