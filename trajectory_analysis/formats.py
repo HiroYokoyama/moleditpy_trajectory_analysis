@@ -95,7 +95,8 @@ class FrameSource:
 
     read_frame(i) returns (float64 [N, 3] in Angstrom, box) where box is a 3x3
     matrix whose rows are the cell vectors in Angstrom, or None when there is no cell.
-    energy(i) and time(i) return a float or None.
+    energy(i) and time(i) return a float or None; times are in ps, and time_unit(i)
+    says how the number in the file was read (None when that is not known).
     """
 
     n_frames = 0
@@ -110,6 +111,9 @@ class FrameSource:
         return None
 
     def time(self, index):
+        return None
+
+    def time_unit(self, index):
         return None
 
     def close(self):
@@ -171,7 +175,7 @@ class MappedFrames(FrameSource):
 
     def _frame_meta(self, index):
         if self._meta is None:
-            return (None, None)
+            return (None, None, None)
         if index not in self._meta_cache:
             start, end = self.ranges[index]
             # Metadata lives in the first lines of a frame; 4 kB is plenty.
@@ -184,6 +188,9 @@ class MappedFrames(FrameSource):
 
     def time(self, index):
         return self._frame_meta(index)[1]
+
+    def time_unit(self, index):
+        return self._frame_meta(index)[2]
 
     def close(self):
         try:
@@ -218,7 +225,24 @@ _ENERGY_RES = [
     re.compile(r"(?:^|\s)(?:E|energy)\s+" + _NUMBER + r"(?:\s|$)"),
 ]
 _BARE_NUMBER_RE = re.compile(r"^\s*" + _NUMBER + r"\s*$")
-_TIME_RE = re.compile(r"(?:^|\s)(?:t|[Tt][Ii][Mm][Ee])\s*=\s*" + _NUMBER)
+_TIME_RE = re.compile(
+    r"(?:^|\s)(?:t|[Tt][Ii][Mm][Ee])\s*=\s*" + _NUMBER + r"(?:\s*([fpn]s)\b)?"
+)
+_PS_PER_UNIT = {"fs": 1e-3, "ps": 1.0, "ns": 1e3}
+ASSUMED_PS = "ps (assumed, the file gives no unit)"
+# CP2K writes the MD time in fs without a unit (write_trajectory in motion_utils.F,
+# called with time*femtoseconds).  Its XMOL, PDB and extended-XYZ titles are:
+#   i = 1, time = 0.500, E = -17.16
+#   Step 1, time = .500, E = -17.16
+#   Lattice="..." Properties=... pbc="T T T" Step=1 Time=0.500 Energy=-17.16
+_CP2K_RE = re.compile(
+    r"^\s*(?:i\s*=\s*[\d*]+|Step\s+\d+)\s*,\s*time\s*=\s*"
+    + _NUMBER
+    + r"\s*,\s*E\s*="
+    + r'|\bpbc="[TF ]+"\s+Step=[\d*]+\s+Time='
+    + _NUMBER
+    + r"\s+Energy="
+)
 
 
 def _to_float(text):
@@ -243,10 +267,27 @@ def parse_energy(comment):
     return None
 
 
-def parse_time(comment):
-    """Time from a 't= 10.0' style title (GROMACS trjconv), or None."""
+def read_time(comment, no_unit=ASSUMED_PS):
+    """(time in ps, how it was read) from a title such as 't= 10.0', or (None, None).
+
+    A unit written after the number and CP2K's fs titles are converted; any other
+    number is taken as ps (GROMACS) and described with `no_unit`.
+    """
     match = _TIME_RE.search(comment or "")
-    return _to_float(match.group(1)) if match else None
+    value = _to_float(match.group(1)) if match else None
+    if value is None:
+        return None, None
+    unit = match.group(2)
+    if unit:
+        return value * _PS_PER_UNIT[unit], unit
+    if _CP2K_RE.search(comment):
+        return value * _PS_PER_UNIT["fs"], "fs (CP2K)"
+    return value, no_unit
+
+
+def parse_time(comment):
+    """Time in ps from a title line, or None."""
+    return read_time(comment)[0]
 
 
 # ---------------------------------------------------------------- fixed-width floats
@@ -419,14 +460,14 @@ def parse_pdb_frame(block):
 
 
 def _pdb_meta(head):
-    energy = time = None
+    energy = time = unit = None
     for line in _REMARK_RE.findall(head):
         text = line.decode("latin-1")[6:]
         if energy is None:
             energy = parse_energy(text)
         if time is None:
-            time = parse_time(text)
-    return energy, time
+            time, unit = read_time(text, "ps")
+    return energy, time, unit
 
 
 def _pdb_frame_ranges(mm):
@@ -586,7 +627,7 @@ def _gro_parser(width, n_atoms):
 
 def _gro_meta(head):
     title = _nth_line(head, 0)
-    return parse_energy(title), parse_time(title)
+    return parse_energy(title), *read_time(title, "ps")
 
 
 def open_gro(path):
@@ -669,7 +710,7 @@ def _xyz_meta(head):
     # Strip the Lattice="..." and Properties=... fields before looking for energy.
     stripped = _LATTICE_RE.sub(" ", comment)
     stripped = re.sub(r"Properties\s*=\s*\S+", " ", stripped, flags=re.IGNORECASE)
-    return parse_energy(stripped), parse_time(stripped)
+    return parse_energy(stripped), *read_time(stripped)
 
 
 def _xyz_count(line):
