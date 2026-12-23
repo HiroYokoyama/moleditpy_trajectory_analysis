@@ -155,8 +155,8 @@ class _Parser:
                 dtype=bool,
             )
         if word == "hydrogen":
-            return np.array([s == "H" for s in top.symbols], dtype=bool)
-        return np.array([s != "H" for s in top.symbols], dtype=bool)  # heavy
+            return np.array([s in ("H", "D") for s in top.symbols], dtype=bool)
+        return np.array([s not in ("H", "D") for s in top.symbols], dtype=bool)  # heavy
 
     def _keyword(self, key, values):
         top = self.top

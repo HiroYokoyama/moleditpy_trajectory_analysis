@@ -5,7 +5,10 @@ The guessing rules follow the Large System Viewer plugin's readers (copied, not
 imported, so this plugin works on its own).
 """
 
-# Symbol and standard atomic weight (IUPAC conventional values, amu), Z = 0..86.
+import re
+
+# Symbol and standard atomic weight (IUPAC conventional values, amu), Z = 0..103.
+# Elements without stable isotopes carry the mass number of the longest-lived one.
 _TABLE = (
     ("X", 0.0),
     ("H", 1.008),
@@ -94,11 +97,57 @@ _TABLE = (
     ("Po", 209.0),
     ("At", 210.0),
     ("Rn", 222.0),
+    ("Fr", 223.0),
+    ("Ra", 226.0),
+    ("Ac", 227.0),
+    ("Th", 232.04),
+    ("Pa", 231.04),
+    ("U", 238.03),
+    ("Np", 237.0),
+    ("Pu", 244.0),
+    ("Am", 243.0),
+    ("Cm", 247.0),
+    ("Bk", 247.0),
+    ("Cf", 251.0),
+    ("Es", 252.0),
+    ("Fm", 257.0),
+    ("Md", 258.0),
+    ("No", 259.0),
+    ("Lr", 262.0),
 )
 
 SYMBOLS = [s for s, _ in _TABLE]
 MASSES = [m for _, m in _TABLE]
 ATOMIC_NUMBER = {s.upper(): z for z, s in enumerate(SYMBOLS) if z > 0}
+ATOMIC_NUMBER["D"] = 1
+DEUTERIUM_MASS = 2.0141
+# Two-letter symbols an atom name is searched for.  The actinides are left out:
+# names such as NO1 or CM2 are far more often nitrogen and carbon.
+_NAME_SYMBOLS = {s.upper(): s for s in SYMBOLS[1:87] if len(s) == 2}
+# Symbols that are not taken for carbon, nitrogen ... names when written in capitals.
+_CAPITAL_SYMBOLS = frozenset(
+    [
+        "AG",
+        "AL",
+        "AU",
+        "CU",
+        "FE",
+        "IR",
+        "LI",
+        "MG",
+        "MN",
+        "MO",
+        "NI",
+        "PD",
+        "PT",
+        "RH",
+        "RU",
+        "SI",
+        "TI",
+        "ZN",
+        "ZR",
+    ]
+)
 
 # Residue names that are single-ion residues in MD force fields.
 ION_RESIDUES = {
@@ -163,6 +212,30 @@ PROTEIN_RESIDUES = frozenset(
     ]
 )
 
+NUCLEIC_RESIDUES = frozenset(
+    base + end
+    for base in [
+        "A",
+        "C",
+        "G",
+        "U",
+        "DA",
+        "DC",
+        "DG",
+        "DT",
+        "RA",
+        "RC",
+        "RG",
+        "RU",
+        "ADE",
+        "CYT",
+        "GUA",
+        "THY",
+        "URA",
+    ]
+    for end in ("", "5", "3")
+)
+
 WATER_RESIDUES = frozenset(
     [
         "HOH",
@@ -202,8 +275,15 @@ def mass(z):
     return MASSES[z] if 0 <= z < len(MASSES) else 0.0
 
 
+def symbol_mass(text):
+    """Mass in amu for an element symbol, D included; 0 when unknown."""
+    return DEUTERIUM_MASS if text == "D" else mass(atomic_number(text))
+
+
 def normalize_symbol(text):
     """'CL' / 'cl' / 'Cl' -> 'Cl'; unknown symbols are returned title-cased."""
+    if str(text).strip().upper() == "D":
+        return "D"
     z = atomic_number(text)
     if z:
         return SYMBOLS[z]
@@ -216,6 +296,25 @@ def _first_alpha(text):
         if ch.isalpha():
             return ch.upper()
     return ""
+
+
+def label_element(label):
+    """Element of a label in an XYZ file: Fe, FE, 26, Fe1, Fe_a, OW; 'X' when unknown."""
+    text = str(label).strip()
+    z = atomic_number(text)
+    if text.isdigit():
+        return symbol(z)
+    # Capitals such as CM or NO are labels of carbon and nitrogen atoms.
+    if z and (z <= 86 or text[1:].islower() or len(text) == 1):
+        return normalize_symbol(text)
+    run = re.match(r"[A-Za-z]*", text).group()
+    if run != text and atomic_number(run):
+        return label_element(run)
+    if run[1:2].islower():
+        found = atomic_number(run[:2])
+        return SYMBOLS[found] if found else "X"  # Bq, Du ... are no atoms
+    first = run[:1]
+    return first if first and first in "HBCNOFPSKI" and run != "BQ" else "X"
 
 
 def guess_pdb_element(name4, resname="", hetatm=False):
@@ -234,7 +333,7 @@ def guess_pdb_element(name4, resname="", hetatm=False):
         if (
             len(candidate) == 2
             and candidate.isalpha()
-            and candidate.upper() in ATOMIC_NUMBER
+            and candidate.upper() in _NAME_SYMBOLS
             and not (candidate[0].upper() == "H" and len(stripped) == 4)
         ):
             return candidate[0].upper() + candidate[1].lower()
@@ -258,4 +357,17 @@ def guess_name_element(name, resname=""):
         and resname.strip().upper() not in PROTEIN_RESIDUES
     ):
         return letters[0].upper() + letters[1].lower()
-    return letters[0].upper()
+    residue = resname.strip().upper()
+    if residue not in PROTEIN_RESIDUES | NUCLEIC_RESIDUES | WATER_RESIDUES:
+        run = re.match(r"[^A-Za-z]*([A-Za-z]*)", stripped).group(1)
+        found = _NAME_SYMBOLS.get(run[:2].upper())
+        if found and (
+            run[1].islower()
+            or run.upper() in _CAPITAL_SYMBOLS
+            or run.upper() == residue.rstrip("+-0123456789")
+        ):
+            return found
+    first = letters[0].upper()
+    if first == "D" and len(letters) > 1 and residue not in WATER_RESIDUES:
+        return "X"  # DUM and the like, not deuterium
+    return first

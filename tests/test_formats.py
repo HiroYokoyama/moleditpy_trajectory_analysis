@@ -9,7 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _data import write_gro, write_pdb, write_xyz
 
-from trajectory_analysis import formats
+from trajectory_analysis import analysis, elements, formats
+from trajectory_analysis.selection import select_indices
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -186,3 +187,116 @@ def test_cell_from_property_record_versions():
         text = json.dumps({"version": version, "lattice": lattice})
         assert formats.cell_from_property(text) is None
     assert formats.cell_from_property("[1, 2, 3]") is None
+
+
+@pytest.mark.parametrize(
+    ("name", "resname", "element"),
+    [
+        ("Si1", "SIO", "Si"),
+        ("SI12", "SLAB", "Si"),
+        ("FE", "HEME", "Fe"),
+        ("Cu2", "CUB", "Cu"),
+        ("PT", "PT", "Pt"),
+        ("AU", "AUS", "Au"),
+        ("CD", "CD", "Cd"),
+        # Names of organic and biological atoms stay what they were.
+        ("CD", "LIG", "C"),
+        ("CA", "LIG", "C"),
+        ("NO1", "LIG", "N"),
+        ("CA", "ALA", "C"),
+        ("SI", "MET", "S"),
+        ("HW1", "SOL", "H"),
+        ("CL1", "LIG", "Cl"),
+        ("D", "LIG", "D"),
+        ("DW1", "SOL", "D"),
+        ("DUM", "LIG", "X"),
+    ],
+)
+def test_elements_of_gro_names(name, resname, element):
+    assert elements.guess_name_element(name, resname) == element
+
+
+def test_pdb_names_are_not_read_as_actinides():
+    assert elements.guess_pdb_element("NO1A", "LIG", True) == "N"
+    assert elements.guess_pdb_element("CM2A", "LIG", True) == "C"
+
+
+def test_xyz_labels_keep_the_element_and_the_name(tmp_path):
+    labels = ["Fe1", "OW", "HW1", "C_a", "U", "D", "26", "cl", "Bq", "CM", "Pu"]
+    path = tmp_path / "t.xyz"
+    write_xyz(path, labels, np.zeros((1, len(labels), 3)))
+    top, src = formats.open_trajectory(str(path))
+    src.close()
+    assert top.symbols == ["Fe", "O", "H", "C", "U", "D", "Fe", "Cl", "X", "C", "Pu"]
+    assert top.names[:4] == ["Fe1", "OW", "HW1", "C_a"]
+    assert top.names[4:8] == ["U", "D", "Fe", "Cl"]
+    masses = top.masses()
+    assert masses[4] == pytest.approx(238.03) and masses[5] == pytest.approx(2.0141)
+    assert select_indices("name OW", top).tolist() == [1]
+    assert select_indices("hydrogen", top).tolist() == [2, 5]
+
+
+def _xyz_blocks(counts, sep=""):
+    blocks = []
+    for f, n in enumerate(counts):
+        rows = "".join(f"C {f}.0 {i}.0 0.0\n" for i in range(n))
+        blocks.append(f"{n}\nframe {f}\n{rows}")
+    return sep.join(blocks)
+
+
+@pytest.mark.parametrize("sep", ["", "\n", "\n \n\n"])
+def test_blank_lines_between_xyz_frames(tmp_path, sep):
+    path = tmp_path / "t.xyz"
+    path.write_text(_xyz_blocks([2] * 5, sep) + "\n\n", encoding="ascii")
+    _, src = formats.open_trajectory(str(path))
+    try:
+        assert src.n_frames == 5 and src.notes == ()
+        assert [src.read_frame(i)[0][1, 0] for i in range(5)] == [0, 1, 2, 3, 4]
+    finally:
+        src.close()
+
+
+@pytest.mark.parametrize(
+    ("text", "frames", "note"),
+    [
+        (_xyz_blocks([2, 2, 3, 2]), 2, "frame 3 has 3 atoms, the first one 2"),
+        (_xyz_blocks([2, 2]) + "END\n", 2, "The last frame (3) is incomplete"),
+        (_xyz_blocks([2, 2]) + "END\n1\n2\n3\n4\n", 2, "'END' stands where"),
+        (_xyz_blocks([2, 2], "\n") + "2\nlast\nC 0 0 0\n", 2, "(3) is incomplete"),
+    ],
+)
+def test_a_shortened_xyz_trajectory_says_why(tmp_path, text, frames, note):
+    path = tmp_path / "t.xyz"
+    path.write_text(text, encoding="ascii")
+    top, src = formats.open_trajectory(str(path))
+    try:
+        assert src.n_frames == frames
+        assert note in src.notes[0]
+        result = analysis.run("rg", top, src, {})
+        assert src.notes[0] in result.notes
+    finally:
+        src.close()
+
+
+@pytest.mark.parametrize(
+    ("properties", "row"),
+    [
+        ("id:I:1:species:S:1:pos:R:3", "{i} {s} {x} 2.0 3.0"),
+        ("pos:R:3:species:S:1", "{x} 2.0 3.0 {s}"),
+        ("species:S:1:forces:R:3:pos:R:3", "{s} 7.0 8.0 9.0 {x} 2.0 3.0"),
+        ("species:S:1:pos:R:3:Z:I:1", "{s} {x} 2.0 3.0 8"),
+    ],
+)
+def test_extended_xyz_columns(tmp_path, properties, row):
+    path = tmp_path / "t.xyz"
+    body = "\n".join(
+        row.format(i=i + 1, s=s, x=float(i)) for i, s in enumerate(["O", "H"])
+    )
+    path.write_text(f"2\nProperties={properties} energy=-1.5\n{body}\n" * 2, "ascii")
+    top, src = formats.open_trajectory(str(path))
+    try:
+        assert top.symbols == ["O", "H"]
+        assert np.allclose(src.read_frame(1)[0], [[0, 2, 3], [1, 2, 3]])
+        assert src.energy(1) == -1.5
+    finally:
+        src.close()

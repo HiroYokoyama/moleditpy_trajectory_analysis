@@ -203,3 +203,77 @@ def test_settings_column_scrolls_and_ignores_the_wheel(qapp, dialog):
     )
     QApplication.sendEvent(spin, event)
     assert spin.value() == before
+
+
+def test_energy_table_shows_the_digits_that_differ(qapp, dialog, tmp_path):
+    path = tmp_path / "e.xyz"
+    path.write_text(
+        "".join(f"1\n{e}\nC 0 0 0\n" for e in ("-1100.123456", "-1100.123789")),
+        encoding="ascii",
+    )
+    dialog.path_edit.setText(str(path))
+    dialog.load_source()
+    _wait(qapp, dialog)
+    dialog.analysis_combo.setCurrentIndex(dialog.analysis_combo.findData("energy"))
+    dialog.run_analysis()
+    _wait(qapp, dialog)
+    shown = [dialog.table.item(r, 2).text() for r in range(2)]
+    assert shown == ["-1100.123456", "-1100.123789"]
+
+
+def test_run_reads_the_current_molecule_again(qapp, dialog):
+    chem = pytest.importorskip("rdkit.Chem")
+    from rdkit.Geometry import Point3D
+
+    mol = chem.MolFromSmiles("CC")
+    conf = chem.Conformer(2)
+    conf.SetAtomPosition(1, Point3D(1.5, 0, 0))
+    mol.AddConformer(conf)
+    current = [mol]
+    dialog.get_molecule = lambda: current[0]
+    dialog.mol_radio.setChecked(True)
+    dialog.analysis_combo.setCurrentIndex(dialog.analysis_combo.findData("rg"))
+    dialog.run_analysis()
+    _wait(qapp, dialog)
+    assert dialog.result.rows[0][2] == pytest.approx(0.75)
+    marks = len(dialog.marks)
+    edited = chem.Mol(mol)
+    edited.GetConformer().SetAtomPosition(1, Point3D(3.0, 0, 0))
+    current[0] = edited
+    dialog.run_analysis()
+    _wait(qapp, dialog)
+    assert dialog.result.rows[0][2] == pytest.approx(1.5)
+    assert len(dialog.marks) == marks  # a run is no change of the project
+    current[0] = None
+    dialog.run_analysis()
+    assert "current molecule" in dialog.warnings[-1]
+
+
+def test_a_quarter_femtosecond_fits_the_time_field(qapp, dialog):
+    dialog.dt_spin.setValue(0.00025)
+    assert dialog.read_settings()["dt"] == pytest.approx(0.00025, abs=1e-12)
+
+
+def test_rmsd_rmsf_and_rg_pages_are_stored_separately(qapp, dialog):
+    dialog.rmsd_widgets["rmsd"][0].setText("element C")
+    dialog.rmsd_widgets["rmsf"][0].setText("element N")
+    dialog.rmsd_widgets["rmsf"][2].setValue(7)
+    dialog.rg_unwrap.setChecked(False)
+    for kind, selection, unwrap in (
+        ("rmsd", "element C", True),
+        ("rmsf", "element N", True),
+        ("rg", "element C", False),
+        ("density", "element C", True),
+    ):
+        dialog.analysis_combo.setCurrentIndex(dialog.analysis_combo.findData(kind))
+        stored = dialog.read_settings()
+        assert (stored["rmsd_sel"], stored["unwrap"]) == (selection, unwrap)
+        dialog.apply_settings(stored)
+        assert dialog.rmsd_widgets["rmsd"][0].text() == "element C"
+        assert dialog.rmsd_widgets["rmsf"][0].text() == "element N"
+        assert dialog.rmsd_widgets["rmsf"][2].value() == 7
+        assert not dialog.rg_unwrap.isChecked()
+    # Projects of older versions have one set for all pages.
+    del stored["pages"]
+    dialog.apply_settings({**stored, "rmsd_sel": "heavy"})
+    assert dialog.rmsd_widgets["rmsf"][0].text() == "heavy"

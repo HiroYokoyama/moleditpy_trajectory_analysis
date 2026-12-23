@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.1.8 — 2026-12-23
+
+### Wrong results
+
+- **Rg, RMSD and RMSF from constant-pressure trajectories with broken molecules**: when the
+  atoms of a molecule crossed a cell face in different frames, the change of the box was
+  added to their distance for good, and the molecule was stretched more with every crossing.
+  Atoms are now followed by the faces they have crossed, so molecules stay intact. Run such
+  analyses again. NVT runs and trajectories with whole molecules do not change, nor does MSD.
+- **RMSD and RMSF with a reference frame that the stride skips** (frames from 1, stride 2,
+  reference 4): the reference was not unwrapped, so every value could be off by up to a cell
+  length. Run them again; the default reference, frame 1, was right.
+- **"Current molecule" was analysed as it was when it was loaded**, not after an edit or an
+  optimization. It is read again on every run now.
+- **Elements of GRO atoms**: silicon was read as S, iron as F, copper as C, platinum as P, and
+  aluminium, gold and silver had no mass. Affected are mass density, mass-weighted Rg, the
+  removal of drift, and selections by element, for surfaces, silica, metals and
+  metalloproteins. Two-letter symbols with a small second letter, and common metals and Si in
+  capitals, are recognised now outside protein, nucleic acid and water residues. Run them
+  again. The result lists the elements that were guessed from atom names.
+- **XYZ labels such as `Fe1` or `OW`**, elements above Rn, and D had no element and mass 0.
+  They are read now, and the label is kept as the atom name. A result that uses masses says
+  when an atom has none.
+- **Short time steps**: the field "Time per file frame" had 4 decimals in ps, so 0.25 fs
+  became 0.2 or 0.3 fs and D was off by about 20 %. It has 6 now. Type such a step again.
+- **Energies lost digits**: the table showed 6 and the CSV file 8, so conformers could look
+  equal. Both have 12 now.
+
+### Fixed
+
+- An XYZ trajectory with blank lines between the frames is read to the end. When reading
+  stops early (another atom count, an incomplete last frame), the file information and the
+  results say where and why.
+- The columns named in the extended-XYZ `Properties=` field are used, so files that do not
+  begin with species and position can be read.
+- RMSD, RMSF and Rg pages are each stored in the project; edits on one of them were lost.
+
 ## 0.1.7 — 2026-12-23
 
 - **Wrong results, 0.1.6 and earlier: times in CP2K files were read as ps, but CP2K

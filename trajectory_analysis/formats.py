@@ -47,6 +47,7 @@ class Topology:
     names: list = field(default_factory=list)
     resnames: list = field(default_factory=list)
     resids: list = field(default_factory=list)
+    guessed: bool = False  # elements taken from the atom names
 
     def __post_init__(self):
         n = len(self.symbols)
@@ -70,7 +71,7 @@ class Topology:
 
     def masses(self):
         return np.array(
-            [elements.mass(elements.atomic_number(s)) for s in self.symbols],
+            [elements.symbol_mass(s) for s in self.symbols],
             dtype=np.float64,
         )
 
@@ -97,12 +98,14 @@ class FrameSource:
     matrix whose rows are the cell vectors in Angstrom, or None when there is no cell.
     energy(i) and time(i) return a float or None; times are in ps, and time_unit(i)
     says how the number in the file was read (None when that is not known).
+    notes are sentences about the file for the user.
     """
 
     n_frames = 0
     n_atoms = 0
     default_box = None
     energy_label = "Energy (file units)"
+    notes = ()
 
     def read_frame(self, index):  # pragma: no cover - interface
         raise NotImplementedError
@@ -493,6 +496,7 @@ def _pdb_frame_ranges(mm):
 
 def _pdb_topology(block):
     symbols, names, resnames, resids = [], [], [], []
+    guessed = False
     for line in block.split(b"\n"):
         rec = line[:6]
         if rec != b"HETATM" and line[:4] != b"ATOM":
@@ -503,6 +507,7 @@ def _pdb_topology(block):
         element = text[76:78].strip()
         if not (element.isalpha() and elements.atomic_number(element)):
             element = elements.guess_pdb_element(name, resname, rec == b"HETATM")
+            guessed = True
         try:
             resids.append(int(text[22:26]))
         except ValueError:
@@ -510,7 +515,7 @@ def _pdb_topology(block):
         symbols.append(element)
         names.append(name.strip())
         resnames.append(resname)
-    return Topology(symbols, names, resnames, resids)
+    return Topology(symbols, names, resnames, resids, guessed)
 
 
 def open_pdb(path):
@@ -664,7 +669,7 @@ def open_gro(path):
         resnames.append(resname)
         names.append(name)
         symbols.append(elements.guess_name_element(name, resname))
-    topology = Topology(symbols, names, resnames, resids)
+    topology = Topology(symbols, names, resnames, resids, guessed=True)
     return topology, MappedFrames(path, ranges, n, parse, box, _gro_meta)
 
 
@@ -687,16 +692,43 @@ def xyz_cell(comment):
     return valid_cell(np.array(v).reshape(3, 3))
 
 
+_PROPERTIES_RE = re.compile(r'Properties\s*=\s*"?([^\s"]+)', re.IGNORECASE)
+
+
+def _xyz_columns(comment):
+    """(label column or None, first coordinate column) of a frame.
+
+    Extended XYZ names its columns, e.g. Properties=id:I:1:species:S:1:pos:R:3.
+    """
+    match = _PROPERTIES_RE.search(comment or "")
+    if not match:
+        return 0, 1
+    parts = match.group(1).split(":")
+    found, column = {}, 0
+    try:
+        for name, count in zip(parts[::3], parts[2::3]):
+            found[name.lower()] = column
+            column += int(count)
+    except ValueError:
+        return 0, 1
+    if "pos" not in found:
+        return 0, 1
+    label = next((found[k] for k in ("species", "element", "z") if k in found), None)
+    return label, found["pos"]
+
+
 def _xyz_parser(n_atoms):
     def parse(block):
         lines = block.split(b"\n", n_atoms + 2)
         body = lines[2 : 2 + n_atoms]
-        box = xyz_cell(lines[1].decode("latin-1")) if len(lines) > 1 else None
+        comment = lines[1].decode("latin-1") if len(lines) > 1 else ""
+        box = xyz_cell(comment)
+        label, pos = _xyz_columns(comment)
         tokens = b" ".join(body).split()
-        if len(tokens) == 4 * n_atoms:
+        if len(tokens) == 4 * n_atoms and (label, pos) == (0, 1):
             table = np.array(tokens, dtype="S").reshape(n_atoms, 4)[:, 1:]
             return table.astype(np.float64), box
-        rows = [line.split()[1:4] for line in body]
+        rows = [line.split()[pos : pos + 3] for line in body]
         try:
             return np.array(rows, dtype=np.float64), box
         except ValueError as exc:
@@ -709,7 +741,7 @@ def _xyz_meta(head):
     comment = _nth_line(head, 1)
     # Strip the Lattice="..." and Properties=... fields before looking for energy.
     stripped = _LATTICE_RE.sub(" ", comment)
-    stripped = re.sub(r"Properties\s*=\s*\S+", " ", stripped, flags=re.IGNORECASE)
+    stripped = _PROPERTIES_RE.sub(" ", stripped)
     return parse_energy(stripped), *read_time(stripped)
 
 
@@ -720,6 +752,57 @@ def _xyz_count(line):
         raise FormatError("line 1 of an XYZ file must be the atom count") from exc
 
 
+def _xyz_frame_ranges(mm, n):
+    """(byte ranges of the frames, what was left out or None)."""
+    size = len(mm)
+    ranges = []
+    complete = True
+    for start, end in _periodic_line_offsets(mm, n + 2):
+        line, _ = _first_lines(mm, 1, start)
+        try:
+            complete = _xyz_count(line[0]) == n
+        except FormatError:
+            complete = False
+        if not complete:
+            break
+        ranges.append((start, end))
+    if complete:
+        end = _first_lines(mm, n + 2, ranges[-1][0])[1] if ranges else 0
+        if end < size and mm[end:size].strip():
+            return ranges, f"The last frame ({len(ranges) + 1}) is incomplete."
+        return ranges, None
+    # Blank lines between the frames, or another file appended: go frame by frame.
+    base = ranges[-1][1] if ranges else 0
+    newlines = np.flatnonzero(np.frombuffer(mm[base:size], dtype=np.uint8) == 10)
+    starts = np.concatenate(([base], newlines + base + 1, [size + 1]))
+    starts = starts[(starts < size) | (starts == size + 1)].tolist()
+    total = len(starts) - 1
+    i = 0
+    while True:
+        while i < total and not mm[starts[i] : starts[i + 1]].strip():
+            i += 1
+        if i >= total:
+            return ranges, None
+        frame = f"frame {len(ranges) + 1}"
+        text = mm[starts[i] : starts[i + 1]].decode("latin-1").strip()
+        try:
+            count = _xyz_count(text)
+        except FormatError:
+            return ranges, (
+                f"Reading stopped after frame {len(ranges)}: {text[:40]!r} stands "
+                "where an atom count should be."
+            )
+        if count != n:
+            return ranges, (
+                f"Reading stopped after frame {len(ranges)}: {frame} has {count} "
+                f"atoms, the first one {n}."
+            )
+        if i + n + 2 > total:
+            return ranges, f"The last frame ({len(ranges) + 1}) is incomplete."
+        ranges.append((starts[i], min(starts[i + n + 2], size)))
+        i += n + 2
+
+
 def open_xyz(path):
     f, mm = _open_mmap(path)
     try:
@@ -727,16 +810,7 @@ def open_xyz(path):
         n = _xyz_count(head[0])
         if n <= 0:
             raise FormatError("the XYZ file has no atoms")
-        ranges = _periodic_line_offsets(mm, n + 2)
-        valid = []
-        for start, end in ranges:
-            line, _ = _first_lines(mm, 1, start)
-            try:
-                if _xyz_count(line[0]) != n:
-                    break
-            except FormatError:
-                break
-            valid.append((start, end))
+        valid, note = _xyz_frame_ranges(mm, n)
         if not valid:
             raise FormatError("the XYZ frame is incomplete")
         lines, _ = _first_lines(mm, n + 2)
@@ -746,14 +820,19 @@ def open_xyz(path):
         f.close()
     parse = _xyz_parser(n)
     _, box = parse(block)
-    symbols = []
+    column, _ = _xyz_columns(lines[1])
+    symbols, names = [], []
     for line in lines[2 : 2 + n]:
         parts = line.split()
-        symbols.append(
-            elements.symbol(elements.atomic_number(parts[0])) if parts else "X"
-        )
-    topology = Topology(symbols)
-    return topology, MappedFrames(path, valid, n, parse, box, _xyz_meta)
+        label = parts[column] if column is not None and len(parts) > column else ""
+        symbols.append(elements.label_element(label))
+        # A label such as Fe1 or OW is kept as the atom name.
+        plain = label.isdigit() or label.upper() == symbols[-1].upper()
+        names.append(symbols[-1] if plain or not label else label)
+    frames = MappedFrames(path, valid, n, parse, box, _xyz_meta)
+    if note:
+        frames.notes = (note,)
+    return Topology(symbols, names), frames
 
 
 # ---------------------------------------------------------------------------- SDF
