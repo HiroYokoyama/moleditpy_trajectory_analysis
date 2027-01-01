@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import analysis, formats
+from . import analysis, formats, viewer
 from .plot import make_plot_widget
 from .wheel_guard import install_wheel_guard
 from .worker import JobThread
@@ -130,6 +130,7 @@ class TrajectoryAnalysisDialog(QDialog):
         persistent_settings=None,
         get_molecule=None,
         mark_modified=None,
+        main_window=None,
     ):
         super().__init__(parent)
         self.setWindowTitle(TITLE)
@@ -138,6 +139,7 @@ class TrajectoryAnalysisDialog(QDialog):
         self.persistent_settings = (
             persistent_settings if persistent_settings is not None else {}
         )
+        self.main_window = main_window if main_window is not None else parent
         self.get_molecule = get_molecule
         self.mark_modified = mark_modified
         self._updating = False
@@ -161,6 +163,11 @@ class TrajectoryAnalysisDialog(QDialog):
         src = QGroupBox("Trajectory")
         sl = QGridLayout(src)
         self.file_radio = QRadioButton("File:")
+        self.viewer_radio = QRadioButton(f"Open in the {viewer.VIEWER}")
+        self.viewer_radio.setToolTip(
+            "The structure and trajectory shown there, including formats that other "
+            "plugins read for it (XTC, TRR and DCD with the MD Trajectory Viewer)."
+        )
         self.mol_radio = QRadioButton("Current molecule (each conformer is a frame)")
         self.file_radio.setChecked(True)
         self.path_edit = QLineEdit()
@@ -170,11 +177,12 @@ class TrajectoryAnalysisDialog(QDialog):
         sl.addWidget(self.file_radio, 0, 0)
         sl.addWidget(self.path_edit, 0, 1)
         sl.addWidget(self.browse_button, 0, 2)
-        sl.addWidget(self.mol_radio, 1, 0, 1, 2)
-        sl.addWidget(self.load_button, 1, 2)
+        sl.addWidget(self.viewer_radio, 1, 0, 1, 2)
+        sl.addWidget(self.mol_radio, 2, 0, 1, 2)
+        sl.addWidget(self.load_button, 2, 2)
         self.info_label = QLabel("Nothing loaded.")
         self.info_label.setWordWrap(True)
-        sl.addWidget(self.info_label, 2, 0, 1, 3)
+        sl.addWidget(self.info_label, 3, 0, 1, 3)
         left.addWidget(src)
 
         rng = QGroupBox("Frames and time")
@@ -266,6 +274,12 @@ class TrajectoryAnalysisDialog(QDialog):
         for b in (self.csv_button, self.png_button):
             b.setEnabled(False)
             export.addWidget(b)
+        self.show_3d_button = QPushButton("Show in 3D")
+        self.show_3d_button.setToolTip(
+            f"Colour the ribbon in the {viewer.VIEWER} by the RMSF of the CA atoms"
+        )
+        self.show_3d_button.setEnabled(False)
+        export.addWidget(self.show_3d_button)
         export.addStretch(1)
         backend = QLabel(
             "Plot: matplotlib"
@@ -289,6 +303,7 @@ class TrajectoryAnalysisDialog(QDialog):
         self.cancel_button.clicked.connect(self.cancel_job)
         self.csv_button.clicked.connect(self.export_csv)
         self.png_button.clicked.connect(self.export_png)
+        self.show_3d_button.clicked.connect(self.show_in_3d)
         self.close_button.clicked.connect(self.close)
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.run_analysis)
         for w in self._setting_widgets():
@@ -304,6 +319,12 @@ class TrajectoryAnalysisDialog(QDialog):
                     break
 
         self.apply_settings(self.persistent_settings)
+        if (
+            self.file_radio.isChecked()
+            and not self.path_edit.text()
+            and viewer.current(self.main_window) is not None
+        ):
+            self.viewer_radio.setChecked(True)
 
     # ------------------------------------------------------------ parameter pages
 
@@ -401,6 +422,7 @@ class TrajectoryAnalysisDialog(QDialog):
         widgets = [
             self.path_edit,
             self.file_radio,
+            self.viewer_radio,
             self.first_spin,
             self.last_spin,
             self.stride_spin,
@@ -444,10 +466,9 @@ class TrajectoryAnalysisDialog(QDialog):
         self._updating = True
         try:
             self.path_edit.setText(str(settings.get("path", "")))
-            if settings.get("source", "file") == "molecule":
-                self.mol_radio.setChecked(True)
-            else:
-                self.file_radio.setChecked(True)
+            {"molecule": self.mol_radio, "viewer": self.viewer_radio}.get(
+                settings.get("source"), self.file_radio
+            ).setChecked(True)
             self.first_spin.setValue(int(p["first"]))
             self.last_spin.setValue(int(p["last"]))
             self.stride_spin.setValue(int(p["stride"]))
@@ -512,7 +533,11 @@ class TrajectoryAnalysisDialog(QDialog):
             **pages["rmsd"],
             **pages.get(kind, {}),
             "pages": pages,
-            "source": "file" if self.file_radio.isChecked() else "molecule",
+            "source": "molecule"
+            if self.mol_radio.isChecked()
+            else "viewer"
+            if self.viewer_radio.isChecked()
+            else "file",
             "path": self.path_edit.text().strip(),
             "analysis": kind,
             "first": self.first_spin.value(),
@@ -569,6 +594,9 @@ class TrajectoryAnalysisDialog(QDialog):
     def _current_source_key(self):
         if self.mol_radio.isChecked():
             return ("molecule", None)
+        if self.viewer_radio.isChecked():
+            info = viewer.current(self.main_window)
+            return ("viewer", None) if info is None else viewer.source_key(info)
         return ("file", self.path_edit.text().strip())
 
     def _clear_result(self):
@@ -580,6 +608,7 @@ class TrajectoryAnalysisDialog(QDialog):
         self.summary.clear()
         self.csv_button.setEnabled(False)
         self.png_button.setEnabled(False)
+        self.show_3d_button.setEnabled(False)
 
     def invalidate_molecule_frames(self):
         if getattr(self, "_loaded_key", None) == ("molecule", None):
@@ -604,6 +633,9 @@ class TrajectoryAnalysisDialog(QDialog):
             if self._load_molecule():
                 self._settings_changed()
             return
+        if self.viewer_radio.isChecked():
+            self._load_from_viewer()
+            return
         path = self.path_edit.text().strip()
         if not path:
             self.browse()
@@ -620,6 +652,25 @@ class TrajectoryAnalysisDialog(QDialog):
             return topology, frames, os.path.basename(path), ("file", path)
 
         self.info_label.setText(f"Indexing {os.path.basename(path)}...")
+        self._start(job, self._loaded)
+
+    def _load_from_viewer(self):
+        """Open the files that the Large System Viewer shows now."""
+        mw = self.main_window
+        try:
+            info = viewer.require_current(mw)
+        except viewer.ViewerError as exc:
+            QMessageBox.warning(self, TITLE, str(exc))
+            return
+
+        def job(_progress, cancelled):
+            topology, frames = viewer.open_files(mw, info)
+            if cancelled():
+                frames.close()
+                raise analysis.Cancelled()
+            return topology, frames, viewer.label(info), viewer.source_key(info)
+
+        self.info_label.setText(f"Indexing {viewer.label(info)}...")
         self._start(job, self._loaded)
 
     def _load_molecule(self):
@@ -749,6 +800,26 @@ class TrajectoryAnalysisDialog(QDialog):
             )
         self.csv_button.setEnabled(True)
         self.png_button.setEnabled(True)
+        self.show_3d_button.setEnabled(
+            result.atom_values is not None and self._loaded_key[0] != "molecule"
+        )
+
+    def show_in_3d(self):
+        """Colour the ribbon of the Large System Viewer by the values of this result."""
+        result = self.result
+        if result is None or result.atom_values is None or self.topology is None:
+            return
+        try:
+            viewer.show_atom_values(
+                self.main_window,
+                self.topology,
+                self._loaded_key,
+                result.atom_values,
+                result.title,
+                "Å",
+            )
+        except viewer.ViewerError as exc:
+            QMessageBox.warning(self, TITLE, str(exc))
 
     # -------------------------------------------------------------------- export
 
