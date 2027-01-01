@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Trajectory of the Large System Viewer**: the new source "Open in the Large System
+  Viewer" analyses the structure and trajectory shown there, including XTC, TRR and DCD
+  when the MD Trajectory Viewer plugin is installed. Frames are read one at a time.
+- **Show in 3D** after an RMSF run: colours the ribbon in the Large System Viewer
+  (version 1.3.0 or later) by the RMSF of the CA atoms, with a colour scale. The viewer
+  has to show the analysed files.
+
 ## 0.1.8 — 2026-12-23
 
 ### Wrong results

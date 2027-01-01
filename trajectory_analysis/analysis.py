@@ -129,6 +129,8 @@ class Result:
     rows: object  # 2D array-like, one row per data point
     summary: str = ""
     notes: list = field(default_factory=list)
+    # (atom indices, values) of a result with one value per atom, for the 3D view
+    atom_values: tuple | None = None
 
     def csv_text(self):
         lines = []
@@ -818,6 +820,7 @@ def run_rmsf(topology, frames, params, progress=None, cancelled=None):
         rows=rows,
         summary=summary,
         notes=[_range_note(indices)],
+        atom_values=(sel, rmsf),
     )
 
 
